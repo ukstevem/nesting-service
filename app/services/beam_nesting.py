@@ -80,6 +80,49 @@ def _build_first_fit_hint(
     return hint_x, hint_y
 
 
+def _greedy_fallback(
+    items: List[Dict],
+    bins: List[Dict],
+    kerf: int,
+) -> tuple[List[Dict], set]:
+    """First-fit-decreasing greedy packing.  Used when the CP-SAT solver
+    returns a corrupted feasible solution."""
+    log.warning("greedy_fallback_used")
+    sorted_items = sorted(enumerate(items), key=lambda t: -int(t[1]["length"]))
+    n_bins = len(bins)
+    rem = {j: bins[j]["length"] for j in range(n_bins)}
+    bin_contents: Dict[int, list] = {j: [] for j in range(n_bins)}
+
+    assigned_idx: set = set()
+    for i, it in sorted_items:
+        L = int(it["length"])
+        for j in range(n_bins):
+            extra = kerf if bin_contents[j] else 0
+            if rem[j] >= L + extra:
+                bin_contents[j].append(it)
+                assigned_idx.add(it["item_index"])
+                rem[j] -= (L + extra)
+                break
+
+    result_bins = []
+    for j in range(n_bins):
+        if bin_contents[j]:
+            stock_len = bins[j]["length"]
+            used_len = sum(int(it["length"]) for it in bin_contents[j])
+            n_cuts = len(bin_contents[j])
+            kerf_total = kerf * (n_cuts - 1) if n_cuts > 1 else 0
+            waste = max(0, stock_len - used_len - kerf_total)
+            result_bins.append({
+                "stock_id": bins[j]["id"],
+                "stock_length_mm": stock_len,
+                "used_length_mm": used_len,
+                "waste_mm": waste,
+                "items": bin_contents[j],
+            })
+
+    return result_bins, assigned_idx
+
+
 # ---------------------------------------------------------------------------
 # Single-section CP-SAT solve
 # ---------------------------------------------------------------------------
@@ -117,9 +160,12 @@ def _run_single_section(
             },
         }
 
-    # Expand stock into individual bins
+    # Expand stock into individual bins, sorted shortest-first so the
+    # solver and greedy fallback prefer shorter (scrap/offcut) stock
+    # before cutting into full-length bars.
+    sorted_inventory = sorted(stock_inventory, key=lambda s: int(s["length"]))
     bins: List[Dict] = []
-    for idx, stock in enumerate(stock_inventory):
+    for idx, stock in enumerate(sorted_inventory):
         for copy in range(stock["qty"]):
             bins.append({"id": f"S{idx}_{copy}", "length": int(stock["length"])})
 
@@ -209,6 +255,7 @@ def _run_single_section(
     # --- Extract solution ---
     result_bins = []
     assigned_idx: set = set()
+    item_bin_count = [0] * n  # track how many bins each item is in
     for j in range(num_bins):
         if solver2.value(y[j]):
             bin_items = []
@@ -216,13 +263,37 @@ def _run_single_section(
                 if solver2.value(x[(i, j)]):
                     bin_items.append(items[i])
                     assigned_idx.add(items[i]["item_index"])
+                    item_bin_count[i] += 1
+            stock_len = bins[j]["length"]
+            used_len = sum(int(it["length"]) for it in bin_items)
+            # Compute waste from stock and usage rather than trusting the
+            # solver variable, which can return garbage on feasible (non-
+            # optimal) solutions.
+            n_cuts = len(bin_items)
+            kerf_total = kerf * (n_cuts - 1) if n_cuts > 1 else 0
+            waste = max(0, stock_len - used_len - kerf_total)
             result_bins.append({
                 "stock_id": bins[j]["id"],
-                "stock_length_mm": bins[j]["length"],
-                "used_length_mm": sum(int(it["length"]) for it in bin_items),
-                "waste_mm": solver2.value(scrap[j]),
+                "stock_length_mm": stock_len,
+                "used_length_mm": used_len,
+                "waste_mm": waste,
                 "items": bin_items,
             })
+
+    # Sanity check: no item should be in more than one bin, and no bin
+    # should exceed its stock length.  If the solver returned a corrupted
+    # feasible solution (can happen on timeout with large models), fall
+    # back to the greedy first-fit result.
+    multi = sum(1 for c in item_bin_count if c > 1)
+    overloaded = any(
+        b["used_length_mm"] > b["stock_length_mm"] for b in result_bins
+    )
+    if multi or overloaded:
+        log.warning("nesting_invalid_solution", section=section,
+                    multi_assigned=multi, overloaded=overloaded,
+                    phase2_status=phase2_status)
+        result_bins, assigned_idx = _greedy_fallback(items, bins, kerf)
+        phase2_status = "greedy_fallback"
 
     unassigned = [it for it in items if it["item_index"] not in assigned_idx]
 
@@ -233,7 +304,7 @@ def _run_single_section(
         "phase2_status": phase2_status,
         "summary": {
             "stocks_used": len(result_bins),
-            "total_waste_mm": total_scrap,
+            "total_waste_mm": sum(b["waste_mm"] for b in result_bins),
             "items_placed": best_assigned,
             "items_unassigned": len(unassigned),
         },
